@@ -1,0 +1,203 @@
+================================================================================
+DEALERSOCKET "PUSH TO DMS" (POST TO DMS) — END-TO-END FLOW & API REFERENCE
+================================================================================
+
+1. HIGH-LEVEL ARCHITECTURE
+--------------------------
+Goal: Let a salesperson click a "Push to DMS" button inside GoodShowroom
+(booran-sales-floor.goodshowroom.com) without opening DealerSocket.
+
+Request flow:
+  [GoodShowroom UI Button]
+          |
+          v  (Your own platform API; browser cannot call api.dealersocket.com
+          |   directly because DealerSocket CORS blocks non-dealersocket origins)
+  [Your Backend Server]
+          |--- (1) Read cached DealerSocket Bearer JWT (refreshed every ~90m)
+          |--- (2) Resolve missing IDs via read-only DealerSocket GET endpoints
+          |--- (3) Validate readiness (not Sold, has Quote/ProductId, has Stock #)
+          |--- (4) POST https://api.dealersocket.com/SalesOpportunities/salesOpportunitiesDms
+          v
+  [DealerSocket Backend -> Dealership DMS (e.g., Pentana / Deal Contract)]
+          |
+          v  Returns { "dmsNumber": "...", "messageType": "success", "message": "..." }
+  [Your Backend -> GoodShowroom UI displays DMS #]
+
+
+2. AUTHENTICATION & JWT REFRESH FLOW (WHY PLAYWRIGHT IS USED)
+-------------------------------------------------------------
+DealerSocket does NOT expose a simple stateless POST /login JSON endpoint.
+Instead, it uses a multi-step browser OAuth2/OIDC + Azure B2C federated SSO flow:
+
+  Step A: https://bb.dealersocket.com/
+          Renders a React Home Realm Discovery (HRD) form -> calls
+          POST https://api.dealersocket.com/SoleraSSO/user/
+          to determine SSO policy, then initiates OIDC redirect.
+
+  Step B: https://sso.dealersocket.com/crm/Account/Login
+          Prompts for password and submits form + anti-forgery/session cookies.
+
+  Step C: https://na.login.solera.com/soleranab2b.onmicrosoft.com/...
+          Runs Azure B2C JavaScript SelfAsserted flows, device-info collection,
+          and TOTP 2FA verification (input#otpCode + Verify button).
+
+  Step D: Redirect back to https://bb.dealersocket.com/#access_token=<B2C_JWT>
+          Inside that outer token is the claim `idp_access_token`:
+            - Issuer (`iss`): "https://my.dealersocket.com"
+            - Lifetime (`exp - nbf`): 7200 seconds (2 hours)
+            - Dealerships (`crm_dealership`): list of authorized Site IDs
+              (e.g., ["10304", "10755", "10875", "10876", "11068", "12995"])
+
+Why Playwright is used ONLY for auth:
+- Playwright executes the multi-step JavaScript/cookie/OAuth redirects reliably
+  without having to reverse-engineer Azure B2C CSRF/transaction state tokens.
+- Playwright does NOT run on every "Push to DMS" click. It only runs when the
+  cached 2-hour JWT is missing or within 5 minutes of expiry (e.g., once every
+  ~90 minutes in a background worker).
+- Once the JWT is cached, all lead lookups and the final Push-to-DMS call are
+  pure HTTP REST requests (`requests.Session`) taking ~1 second.
+- If Solera/DealerSocket later grants official OAuth client credentials / API
+  keys, you only swap out `DealerSocketAuth` — `DealerSocketClient` stays intact.
+
+
+3. GOODSHOWROOM LEAD DATA MAPPING
+---------------------------------
+On https://booran-sales-floor.goodshowroom.com/api/leads:
+
+What GoodShowroom ALREADY has on DealerSocket leads:
+- `deal_id`: e.g. "DEALERSOCKET-10876-163673"
+    -> DealershipId (Site ID) = 10876
+    -> EventId (Opportunity ID) = 163673
+- `source_refs[]` (present on cross-referenced Nextgate + DealerSocket leads):
+    -> `site_id`: "10876" (DealershipId)
+    -> `contact_id`: "56157" (EntityId / Customer ID)
+    -> `deal_id`: "DEALERSOCKET-10876-163673" (EventId)
+- `status`, `source_stage`, `deal_number` (on sold leads, e.g. "SM29327")
+
+What GoodShowroom is MISSING (must be resolved or stored):
+- `EntityId` (Customer ID): missing on direct `source: "DealerSocket"` leads
+  (recommended fix: save `contact_id` during your DealerSocket lead import,
+  just like `source_refs[].contact_id` already does).
+- `AddressId` (Franchise / Department ID, e.g. 2 or 4)
+- `QuoteId` / `ProductId` (e.g. "48598")
+- `PushType` (e.g. "dms")
+- `StockNumber` / `VIN` (required by DealerSocket's DMS push validation)
+
+
+4. EXACT API SEQUENCE (ALL 6 ENDPOINTS IN ORDER)
+------------------------------------------------
+Common required headers on every call to https://api.dealersocket.com:
+  Authorization: Bearer <idp_access_token>
+  DealershipId:  <dealershipId>       (e.g. "10876" or "10304")
+  X-RP_rp:       AU                   (Release pool for Australia)
+  Accept:        application/json, text/plain, */*
+  Content-Type:  application/json
+
+Note: Requests to api.dealersocket.com must be made from your backend server
+(CORS restricts browser origins to *.dealersocket.com).
+
+
+--- STEP 1: Check Role Permission (Read-Only) ---
+  Method: POST
+  URL:    https://api.dealersocket.com/api/permissions
+  Body:   {}
+  Check:  Find entry where Key == "PushtoDMS".
+          - `View == true` controls button visibility.
+          - `Edit == true` is required to execute Push to DMS.
+
+
+--- STEP 2 (Fallback only if EntityId is missing): Resolve EntityId from Desk Log ---
+  Method: GET
+  URL:    https://api.dealersocket.com/desklog/dealerships/{dealershipId}/deskLogResults
+          ?addressId=0&selectedDate=YYYY-MM-DD&assignedTo=-1&type=&roleId=-1
+          &appointments=false&noAppointments=false&seeDesking=1
+          &inStoreOnly=false&closedOnly=false
+  Check:  Match `item.eventId == eventId` and read `item.entityId`.
+  Limit:  Desk Log only returns leads active on the queried date(s); older leads
+          will not appear unless `EntityId` (`contact_id`) was stored during sync.
+
+
+--- STEP 3: Fetch Opportunity Details, AddressId, ProductId & Vehicle/Stock ---
+  Method: GET
+  URL:    https://api.dealersocket.com/salesOpportunities/{entityId}/{eventId}?shouldReturnBlankVehicle=true
+  Extracts:
+    - `AddressId`      -> integer (e.g., 2)
+    - `ProductId`      -> integer (must be > 0; 0 means no quote saved)
+    - `Sold` / `Status.Key` -> must NOT be Sold (`Sold == false` and `Status.Key != 225`)
+    - `DmsNumber`      -> empty string if not yet pushed; non-empty if already pushed
+    - `VehiclesOfInterest[].StockNumber` -> checked for stock # presence
+
+
+--- STEP 4: Fetch QuoteId ---
+  Method: GET
+  URL:    https://api.dealersocket.com/SalesOpportunities/quoteId/{dealershipId}/{eventId}
+  Returns: QuoteId (e.g., 48598 -> pass as string "48598" in push payload)
+
+
+--- STEP 5: Fetch PushType ---
+  Method: GET
+  URL:    https://api.dealersocket.com/SalesOpportunities/pushtype/{dealershipId}/{addressId}
+  Returns: "dms" | "secondary" | "both" | ""
+  Note:    If "both", DealerSocket UI asks the user to pick "dms", "secondary", or "both".
+
+
+--- STEP 6: Execute Push to DMS (WRITE ACTION — creates live DMS deal) ---
+  Method: POST
+  URL:    https://api.dealersocket.com/SalesOpportunities/salesOpportunitiesDms
+  Body:
+    {
+      "DealershipId": 10876,
+      "EntityId": 56157,
+      "EventId": 163673,
+      "QuoteId": "48598",
+      "AddressId": 2,
+      "PushType": "dms"
+    }
+
+  Success response example:
+    {
+      "dmsNumber": "SM29327",
+      "messageType": "success",
+      "message": "DEAL_POSTED_SUCCESSFULLY"
+    }
+
+  Error response example:
+    {
+      "dmsNumber": "",
+      "messageType": "error",
+      "message": "NO_STOCK_NUMBER"
+    }
+
+
+5. CLIENT & SERVER VALIDATION ERROR KEYS
+----------------------------------------
+Frontend pre-checks (must pass before POST):
+- DEAL_IN_SOLD_STATUS : Opportunity is already Sold (statusId == 225).
+- NO_QUOTE_AVAILABLE  : ProductId <= 0 or QuoteId missing/0.
+- Already pushed      : DmsNumber is non-empty (confirm before reposting).
+
+Backend/DMS error keys returned in `message` when `messageType == "error"`:
+- SAVE_YOUR_VEHICLE_QUOTE    : You must save your vehicle quote before posting.
+- NO_STOCK_NUMBER            : Cannot process Post to DMS without Stock Number.
+- NO_EMPLOYEE_NUMBER         : Cannot process Post to DMS without DMS Employee Number.
+- SYSTEM_NOT_CONFIGURED      : System is not configured to Post to the DMS.
+- DEAL_IS_QUEUED             : The deal is queued to be posted to the DMS.
+- ERROR_WHILE_POSTING_TO_DMS : Generic DMS error (details may appear in `dmsNumber`
+                               or work notes, e.g. invalid Lead Type for Dept Code).
+
+
+6. PRE-PRODUCTION CHECKLIST
+---------------------------
+1. Store `contact_id` (`EntityId`) on ALL DealerSocket leads in GoodShowroom
+   (currently only Nextgate cross-referenced leads expose it in `source_refs[]`).
+2. Confirm how DealerSocket resolves DMS Employee Number on site 10876/10304:
+   test `--execute` on ONE dummy/test opportunity with a stock vehicle attached
+   to verify whether the shared auth user (<shared_auth_user>) needs a DMS Employee #
+   or whether DealerSocket reads it from `PrimaryAssigned` on the opportunity.
+3. Ensure the opportunity has an inventory vehicle/stock # attached in DealerSocket
+   before pushing (leads with only free-text model names will fail with
+   NO_QUOTE_AVAILABLE or NO_STOCK_NUMBER).
+4. Keep `dry_run=True` during integration testing; enable `dry_run=False` /
+   `--execute` only when ready to create a real DMS record.
+================================================================================
+
