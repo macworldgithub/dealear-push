@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
@@ -117,6 +118,7 @@ class DealerSocketAuth:
         totp_secret: str | None = None,
         token_cache_path: str | Path | None = None,
         min_ttl_seconds: int = 300,
+        allow_login: bool = True,
     ) -> None:
         if not username or not password:
             raise ValueError("DS_USERNAME and DS_PASSWORD are required.")
@@ -125,6 +127,7 @@ class DealerSocketAuth:
         self.totp_secret = totp_secret.strip() if totp_secret else None
         self.token_cache_path = Path(token_cache_path) if token_cache_path else None
         self.min_ttl_seconds = min_ttl_seconds
+        self.allow_login = allow_login
         self._cached_token: str | None = None
 
     def _is_token_valid(self, token: str | None) -> bool:
@@ -159,7 +162,13 @@ class DealerSocketAuth:
             "crm_dealership": claims.get("crm_dealership"),
             "exp": claims.get("exp"),
         }
-        self.token_cache_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.token_cache_path.parent, delete=False) as cache:
+            temporary = Path(cache.name)
+            json.dump(payload, cache)
+        try:
+            temporary.replace(self.token_cache_path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def get_token(self, force_refresh: bool = False) -> str:
         """Return a valid Bearer JWT, refreshing via headless SSO if missing or near expiry."""
@@ -171,7 +180,11 @@ class DealerSocketAuth:
                 self._cached_token = file_token
                 return file_token
 
+        if not self.allow_login:
+            raise RuntimeError("DealerSocket has no usable cached token.")
         token = self._authenticate_via_playwright()
+        if not self._is_token_valid(token):
+            raise RuntimeError("DealerSocket did not issue a usable token.")
         self._cached_token = token
         self._write_cache_file(token)
         return token
@@ -187,10 +200,10 @@ class DealerSocketAuth:
 
     @staticmethod
     def _extract_token_from_fragment(url: str) -> str | None:
-        if "bb.dealersocket.com" not in url or "access_token=" not in url:
+        location = urllib.parse.urlsplit(url)
+        if location.scheme != "https" or location.hostname != "bb.dealersocket.com":
             return None
-        fragment = url.split("#", 1)[1] if "#" in url else ""
-        qs = urllib.parse.parse_qs(fragment)
+        qs = urllib.parse.parse_qs(location.fragment)
         if "access_token" not in qs:
             return None
         try:
@@ -223,7 +236,8 @@ class DealerSocketAuth:
 
             def on_request(req: Any) -> None:
                 nonlocal captured_token
-                if captured_token or "api.dealersocket.com" not in req.url:
+                location = urllib.parse.urlsplit(req.url)
+                if captured_token or location.scheme != "https" or location.hostname != "api.dealersocket.com":
                     return
                 auth = req.headers.get("authorization", "")
                 if auth.startswith("Bearer ") and len(auth) > 50:
@@ -243,6 +257,7 @@ class DealerSocketAuth:
                     if captured_token:
                         break
                     url = page.url
+                    location = urllib.parse.urlsplit(url)
                     frag_token = self._extract_token_from_fragment(url)
                     if frag_token:
                         captured_token = frag_token
@@ -271,7 +286,7 @@ class DealerSocketAuth:
                         "input[name*='code' i]:visible, input[placeholder*='code' i]:visible, "
                         "input[autocomplete='one-time-code']:visible"
                     )
-                    if otp_loc.count() > 0 and any(
+                    if location.scheme == "https" and location.hostname == "na.login.solera.com" and otp_loc.count() > 0 and any(
                         k in lower_text for k in ("verification", "authenticator", "two-factor", "2fa", "enter your code", "one-time")
                     ):
                         if otp_submitted:
@@ -288,7 +303,7 @@ class DealerSocketAuth:
 
                     # 2. Password step (sso.dealersocket.com)
                     pass_loc = page.locator("input[type='password']:visible")
-                    if pass_loc.count() > 0:
+                    if location.scheme == "https" and location.hostname == "sso.dealersocket.com" and pass_loc.count() > 0:
                         disabled_user = page.locator("input[disabled]")
                         if disabled_user.count() > 0 and disabled_user.first.input_value() != self.username:
                             change_btn = page.get_by_role("button", name="CHANGE", exact=True)
@@ -318,7 +333,8 @@ class DealerSocketAuth:
 
                     # 3. Username-only HRD step (bb.dealersocket.com or sso.dealersocket.com)
                     user_loc = page.locator("input[type='text']:visible, input[type='email']:visible")
-                    if user_loc.count() > 0 and "#/landingPage" not in url:
+                    if (location.scheme == "https" and location.hostname in {"bb.dealersocket.com", "sso.dealersocket.com"}
+                            and user_loc.count() > 0 and "#/landingPage" not in url):
                         if user_loc.first.input_value() != self.username:
                             user_loc.first.fill(self.username)
                         clicked = False
@@ -419,7 +435,7 @@ class DealerSocketClient:
         url = f"{API_BASE_URL}/SalesOpportunities/quoteId/{dealership_id}/{event_id}"
         resp = self.session.get(url, headers=self._headers(dealership_id), timeout=self.timeout)
         resp.raise_for_status()
-        return str(resp.json())
+        return str(resp.json() or "").strip()
 
     def get_push_type(self, dealership_id: int, address_id: int) -> str:
         """Fetch configured `PushType` ('dms', 'secondary', 'both', or '') for dealership/franchise."""
@@ -427,7 +443,7 @@ class DealerSocketClient:
         resp = self.session.get(url, headers=self._headers(dealership_id), timeout=self.timeout)
         resp.raise_for_status()
         data = resp.json()
-        return "" if data is None else str(data)
+        return "" if data is None else str(data).strip().lower()
 
     def prepare_push(
         self,
@@ -441,17 +457,28 @@ class DealerSocketClient:
         errors: list[str] = []
         warnings: list[str] = []
 
+        permission = self.get_push_permission(dealership_id)
+        if not permission or not permission.get("View") or not permission.get("Edit"):
+            return {
+                "ready": False,
+                "errors": ["The DealerSocket account does not have permission to push deals for this dealership."],
+                "warnings": [],
+                "permission": permission,
+                "opportunity_summary": None,
+                "payload": None,
+            }
+
         if entity_id is None:
             entity_id = self.resolve_entity_id_from_desklog(dealership_id, event_id)
             if entity_id is None:
-                raise RuntimeError(
-                    f"Could not resolve EntityId for DealershipId={dealership_id}, EventId={event_id} "
-                    "from recent Desk Log. Pass --entity-id (e.g., source_refs[].contact_id) explicitly."
-                )
-
-        permission = self.get_push_permission(dealership_id)
-        if not permission or not permission.get("Edit"):
-            errors.append("User lacks PushtoDMS Edit permission on this dealership.")
+                return {
+                    "ready": False,
+                    "errors": ["The DealerSocket contact could not be found. Open this opportunity in DealerSocket to check its details."],
+                    "warnings": [],
+                    "permission": permission,
+                    "opportunity_summary": None,
+                    "payload": None,
+                }
 
         opp = self.get_opportunity(dealership_id, entity_id, event_id)
         address_id = int(opp["AddressId"])
@@ -460,26 +487,33 @@ class DealerSocketClient:
         sold = bool(opp.get("Sold")) or status_obj.get("Key") == SOLD_STATUS_KEY
         dms_number = str(opp.get("DmsNumber") or "").strip()
 
+        if dms_number and not allow_repost:
+            return {
+                "ready": False,
+                "errors": ["This opportunity already has a DMS deal number."],
+                "warnings": [],
+                "permission": permission,
+                "opportunity_summary": {"DmsNumber": dms_number},
+                "payload": None,
+            }
         if sold:
             errors.append(DMS_ERROR_MESSAGES["DEAL_IN_SOLD_STATUS"])
         if product_id <= 0:
             errors.append(DMS_ERROR_MESSAGES["NO_QUOTE_AVAILABLE"])
-        if dms_number and not allow_repost:
-            errors.append(
-                f"Opportunity already has DmsNumber={dms_number!r}; pass --allow-repost to repost."
-            )
 
         vois = opp.get("VehiclesOfInterest") or []
         preferred_voi = next((v for v in vois if v.get("Preferred")), vois[0] if vois else None)
         stock_no = str((preferred_voi or {}).get("StockNumber") or "").strip()
         if not stock_no:
-            warnings.append("Preferred Vehicle of Interest has no StockNumber; DMS backend may reject with NO_STOCK_NUMBER.")
+            errors.append(DMS_ERROR_MESSAGES["NO_STOCK_NUMBER"])
 
         quote_id = self.get_quote_id(dealership_id, event_id)
-        if not quote_id or quote_id == "0":
+        if not re.fullmatch(r"[1-9][0-9]*", quote_id):
             errors.append(DMS_ERROR_MESSAGES["NO_QUOTE_AVAILABLE"])
 
         push_type = push_type_override if push_type_override is not None else self.get_push_type(dealership_id, address_id)
+        if push_type not in {"dms", "secondary", "both"}:
+            errors.append(DMS_ERROR_MESSAGES["SYSTEM_NOT_CONFIGURED"])
         if push_type == "both" and push_type_override is None:
             warnings.append("Dealership PushType is 'both'; DealerSocket UI prompts user to choose dms/secondary/both.")
 
@@ -552,6 +586,7 @@ class DealerSocketClient:
             json=payload,
             headers=self._headers(dealership_id),
             timeout=self.timeout,
+            allow_redirects=False,
         )
         resp.raise_for_status()
         data = resp.json()
@@ -631,7 +666,7 @@ def main() -> int:
         allow_repost=args.allow_repost,
     )
 
-    if args.execute and not prepared["ready"]:
+    if not prepared["ready"]:
         print(json.dumps({"prepared": prepared, "push_result": None}, indent=2))
         return 1
 

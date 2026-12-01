@@ -1,0 +1,22 @@
+[Unit]
+Description=Refresh the Booran DealerSocket access token
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=15min
+StartLimitBurst=2
+
+[Service]
+Type=oneshot
+User=booran
+Group=booran
+UMask=0077
+WorkingDirectory=/var/www/booran/repositories/dealear-push
+Environment=HOME=/var/www/booran/shared/dealersocket
+ExecStart=/var/www/booran/repositories/dealear-push/.venv/bin/python /var/www/booran/repositories/dealear-push/booran_dealer.py refresh --env /var/www/booran/shared/dealersocket/credentials.env --cache /var/www/booran/shared/dealersocket/token.json
+TimeoutStartSec=180
+Restart=on-failure
+RestartSec=5min
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/www/booran/shared/dealersocket

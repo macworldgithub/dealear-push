@@ -13,7 +13,7 @@ Request flow:
           v  (Your own platform API; browser cannot call api.dealersocket.com
           |   directly because DealerSocket CORS blocks non-dealersocket origins)
   [Your Backend Server]
-          |--- (1) Read cached DealerSocket Bearer JWT (refreshed every ~90m)
+          |--- (1) Read cached DealerSocket Bearer JWT (refreshed hourly on Booran)
           |--- (2) Resolve missing IDs via read-only DealerSocket GET endpoints
           |--- (3) Validate readiness (not Sold, has Quote/ProductId, has Stock #)
           |--- (4) POST https://api.dealersocket.com/SalesOpportunities/salesOpportunitiesDms
@@ -51,9 +51,14 @@ Instead, it uses a multi-step browser OAuth2/OIDC + Azure B2C federated SSO flow
 Why Playwright is used ONLY for auth:
 - Playwright executes the multi-step JavaScript/cookie/OAuth redirects reliably
   without having to reverse-engineer Azure B2C CSRF/transaction state tokens.
-- Playwright does NOT run on every "Push to DMS" click. It only runs when the
-  cached 2-hour JWT is missing or within 5 minutes of expiry (e.g., once every
-  ~90 minutes in a background worker).
+- On Booran, booran-dealersocket-refresh.timer runs the refresh-only bridge once
+  an hour. Push and status requests use the private token cache and do not
+  perform an interactive login. A failed refresh leaves the previous token
+  available until its expiry window, and the systemd service retries once.
+- The refresh service and Sales Floor backend run as booran. They use
+  /var/www/booran/shared/dealersocket/credentials.env and token.json in the
+  same private directory. The integration checkout lives at
+  /var/www/booran/repositories/dealear-push.
 - Once the JWT is cached, all lead lookups and the final Push-to-DMS call are
   pure HTTP REST requests (`requests.Session`) taking ~1 second.
 - If Solera/DealerSocket later grants official OAuth client credentials / API
