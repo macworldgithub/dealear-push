@@ -108,6 +108,11 @@ def parse_goodshowroom_lead(lead: dict[str, Any]) -> dict[str, int | None]:
     }
 
 
+class DealerSocketTotp(pyotp.TOTP):
+    # Keep compatibility with DealerSocket's existing enrolled authenticator seed.
+    min_secret_length_bits = 80
+
+
 class DealerSocketAuth:
     """Manages headless SSO authentication (username + password + TOTP 2FA) and JWT caching."""
 
@@ -196,7 +201,7 @@ class DealerSocketAuth:
         remaining = 30 - (int(time.time()) % 30)
         if remaining < 6:
             time.sleep(remaining + 1)
-        return pyotp.TOTP(self.totp_secret).now()
+        return DealerSocketTotp(self.totp_secret).now()
 
     @staticmethod
     def _extract_token_from_fragment(url: str) -> str | None:

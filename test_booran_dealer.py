@@ -12,6 +12,11 @@ def response(data):
 
 
 class DealerSocketBridgeTest(unittest.TestCase):
+    def test_existing_dealersocket_seed_format_can_generate_a_code(self):
+        auth = DealerSocketAuth("fixture-user", "fixture-password", "JBSWY3DPEHPK3PXP")
+        with patch("push_to_dms.time.sleep"):
+            self.assertRegex(auth._generate_fresh_totp(), r"^\d{6}$")
+
     def test_username_form_is_used_on_the_landing_route(self):
         def fixture_token(claims):
             payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
