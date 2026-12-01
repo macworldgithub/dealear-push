@@ -276,10 +276,6 @@ class DealerSocketAuth:
                     if "invalid username or password" in lower_text:
                         raise RuntimeError("Authentication failed: Invalid username or password.")
 
-                    if "bb.dealersocket.com" in url and ("landingpage" in url.lower() or "salesdashboard" in url.lower()):
-                        time.sleep(1.5)
-                        continue
-
                     # 1. 2FA / OTP step (na.login.solera.com)
                     otp_loc = page.locator(
                         "input#otpCode:visible, input[name*='otp' i]:visible, "
@@ -332,9 +328,9 @@ class DealerSocketAuth:
                         continue
 
                     # 3. Username-only HRD step (bb.dealersocket.com or sso.dealersocket.com)
-                    user_loc = page.locator("input[type='text']:visible, input[type='email']:visible")
+                    user_loc = page.locator("input[name='username' i]:visible, input[autocomplete='username']:visible")
                     if (location.scheme == "https" and location.hostname in {"bb.dealersocket.com", "sso.dealersocket.com"}
-                            and user_loc.count() > 0 and "#/landingPage" not in url):
+                            and user_loc.count() > 0):
                         if user_loc.first.input_value() != self.username:
                             user_loc.first.fill(self.username)
                         clicked = False

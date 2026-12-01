@@ -1,8 +1,10 @@
+import base64
+import json
 import unittest
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock, patch
 
 from booran_dealer import current_status, push_deal
-from push_to_dms import DealerSocketClient
+from push_to_dms import DealerSocketAuth, DealerSocketClient
 
 
 def response(data):
@@ -10,6 +12,38 @@ def response(data):
 
 
 class DealerSocketBridgeTest(unittest.TestCase):
+    def test_username_form_is_used_on_the_landing_route(self):
+        def fixture_token(claims):
+            payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+            return f"fixture.{payload}.fixture"
+
+        token = fixture_token({"iss": "https://my.dealersocket.com"})
+        outer = fixture_token({"idp_access_token": token})
+        page = Mock(url="https://bb.dealersocket.com/#/landingPage")
+        username = Mock(count=Mock(return_value=1))
+        username.first.input_value.return_value = ""
+        submit = Mock(count=Mock(return_value=1))
+        submit.first.click.side_effect = lambda: setattr(page, "url", f"https://bb.dealersocket.com/#access_token={outer}")
+        hidden = Mock(count=Mock(return_value=0))
+
+        def locator(selector):
+            if selector == "body":
+                return Mock(inner_text=Mock(return_value="Sign in"))
+            if "input[name='username' i]" in selector:
+                return username
+            if selector.startswith("button:has-text("):
+                return submit
+            return hidden
+
+        page.locator.side_effect = locator
+        playwright = MagicMock()
+        playwright.__enter__.return_value.chromium.launch.return_value.new_context.return_value.new_page.return_value = page
+        auth = DealerSocketAuth("fixture-user", "fixture-password")
+        with patch("push_to_dms.sync_playwright", return_value=playwright), patch("push_to_dms.time.sleep"):
+            self.assertEqual(auth._authenticate_via_playwright(), token)
+        username.first.fill.assert_called_once_with("fixture-user")
+        submit.first.click.assert_called_once()
+
     def client(self):
         auth = Mock(get_token=Mock(return_value="fixture-auth-token"))
         client = DealerSocketClient(auth)
